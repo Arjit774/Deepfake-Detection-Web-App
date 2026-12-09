@@ -186,21 +186,51 @@ python app.py
 
 See [`docs/INTERVIEW_GUIDE.md`](docs/INTERVIEW_GUIDE.md) for the full technical walkthrough, likely interview questions, and improvement ideas.
 
-## Production deployment
+## Production deployment (Render)
 
-The included `Procfile` is tuned for a single worker because each worker loads its own TensorFlow model:
+This project is ready to deploy on **Render** as a Python web service.
 
+**Build command**
+
+```bash
+pip install -r requirements.txt
 ```
-web: gunicorn app:app --workers 1 --threads 4 --timeout 300
+
+**Start command**
+
+```bash
+gunicorn app:app
 ```
 
-Notes:
+`gunicorn.conf.py` is included so the plain `gunicorn app:app` command binds to `0.0.0.0:$PORT` and uses a long inference-safe timeout. The same settings are mirrored in the `Procfile`:
 
-- Use **one worker** with multiple threads on small instances; scale horizontally only if memory allows.
-- Keep the request timeout generous (model warm-up + frame extraction can take 30–60 s on CPU).
-- Set `FLASK_DEBUG=0` and `WARMUP_ON_START=1` in production.
-- `gunicorn` is intentionally not installed on Windows by `requirements.txt`; run `python app.py` locally or use a Linux container/Render/Heroku.
-- For a Windows production server, install `waitress` and run `waitress-serve --port=5000 app:app`.
+```bash
+gunicorn app:app --workers 1 --threads 4 --timeout 300
+```
+
+Why these settings matter:
+
+- `--workers 1` / `WEB_CONCURRENCY=1` keeps memory predictable (each worker loads TensorFlow + the GRU model + the InceptionV3 backbone).
+- `--threads 4` lets Flask serve health checks while one inference is running.
+- `--timeout 300` gives cold start and longer videos enough time.
+
+The service also exposes `GET /health` for a simple health check.
+
+### Render notes
+
+- **Python version:** pinned via `.python-version` (`3.10.14`) because TensorFlow 2.13 does not support Python 3.12+.
+- **Model file:** `model/deepfake_video_model.h5` is committed to the repo (~4.9 MB) and loaded from a path relative to `app.py`.
+- **First request / cold start:** TensorFlow import + model load + InceptionV3 build can take 1-2 minutes on CPU. The first request may also download InceptionV3 ImageNet weights (~92 MB) to `~/.keras/models/` unless already cached.
+- **Memory:** TensorFlow + InceptionV3 is memory-heavy. Render free tier (512 MB) may run out of memory; use at least a Starter instance (2 GB) for reliable operation.
+- **Filesystem:** `uploads/` is used only for short-lived temp files and is cleaned after every request.
+- **Do not use Netlify** for this backend. Netlify is for static sites/serverless functions, not a long-running Python/TensorFlow Gunicorn service.
+
+For a local Windows production-style run, use `waitress` instead of Gunicorn:
+
+```bash
+pip install waitress
+waitress-serve --host=0.0.0.0 --port=5000 app:app
+```
 
 ## Troubleshooting
 
@@ -209,6 +239,15 @@ Make sure the virtual environment is activated and you are on Python 3.10/3.11, 
 
 **TensorFlow install fails on Python 3.12/3.14**
 The pinned TensorFlow 2.13 does not publish wheels for those versions. Create a Python 3.10 environment as shown above.
+
+**`AttributeError: _ARRAY_API not found` / `numpy.core._multiarray_umath failed to import`**
+Something upgraded NumPy to 2.x in the environment (common culprits: `mediapipe` or `opencv-contrib-python>=5`, which require NumPy 2). TensorFlow 2.13 needs NumPy 1.22–1.24. Remove the conflicting package and restore the pinned versions:
+
+```bash
+pip uninstall -y mediapipe opencv-contrib-python
+pip install --force-reinstall -r requirements.txt
+pip check
+```
 
 **Model fails to load / 503 response**
 Confirm `model/deepfake_video_model.h5` exists. Check the Flask logs for the TensorFlow traceback. The model is loaded with `compile=False`, so no custom loss functions are required.
